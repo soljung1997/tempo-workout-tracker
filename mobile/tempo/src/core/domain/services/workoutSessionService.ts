@@ -1,15 +1,11 @@
 import type { User } from "../../domain/models/user";
 import type { WorkoutSession } from "../../domain/models/workoutSession";
 import type { SessionExercise } from "../../domain/models/sessionExercise";
-import type { 
-    CreateWorkoutSessionInput, 
-    WorkoutSessionRepository 
+import type {
+    CreateWorkoutSessionInput,
+    WorkoutSessionRepository
 } from "../../data/repositories/workoutSession/workoutSessionRepository";
 import type { SessionExerciseRepository } from "../../data/repositories/sessionExercise/sessionExerciseRepository";
-import type { PlannedWorkoutRepository } from "../../data/repositories/plannedWorkout/plannedWorkoutRepository";
-import type { WorkoutPlanRepository } from "../../data/repositories/workoutPlan/workoutPlanRepository";
-import type { PlanExerciseRepository } from "../../data/repositories/planExercise/planExerciseRepository";
-import type { ExerciseRepository } from "../../data/repositories/exercise/exerciseRepository";
 
 import type { TransactionRunner } from "../../data/db/sqliteTransactionRunner";
 
@@ -18,72 +14,145 @@ export type ActiveWorkout = {
     exercises: SessionExercise[];
 };
 
+// Starting can end in two expected ways. "already_active" is not an error:
+// the screen should offer to resume `existingSession` instead.
+export type StartWorkoutResult =
+    | { kind: "started"; workout: ActiveWorkout }
+    | { kind: "already_active"; existingSession: WorkoutSession };
+
 export type WorkoutSessionService = {
-    startWorkout(input: CreateWorkoutSessionInput): Promise<WorkoutSession>;
+    startWorkout(input: CreateWorkoutSessionInput): Promise<StartWorkoutResult>;
     resumeWorkout(userId: User["id"]): Promise<ActiveWorkout | null>;
-    discardWorkout(id: WorkoutSession["id"]): Promise<void>;
+    discardWorkout(sessionId: WorkoutSession["id"]): Promise<void>;
 };
 
 export function createWorkoutSessionService(
     workoutSessionRepository: WorkoutSessionRepository,
     sessionExerciseRepository: SessionExerciseRepository,
-    plannedWorkoutRepository: PlannedWorkoutRepository,
     transactionRunner: TransactionRunner
 ): WorkoutSessionService {
     return {
         async startWorkout(input) {
-            return transactionRunner.run(async (repositories) => {
-                const existingSession = 
+            return transactionRunner.run<StartWorkoutResult>(async (repositories) => {
+                const existingSession =
                     await repositories.workoutSessions.findInProgressByUserId(
                         input.userId
                     );
-                
+
                 if (existingSession) {
-                    throw new Error("An active workout session already exists");
+                    return { kind: "already_active", existingSession };
                 }
 
-                const session = await repositories.workoutSessions.create(input);
-                
-                //copy the data onto the sessionExercises
+                const workoutPlanId = input.workoutPlanId;
 
-                const workoutPlanId = session.workoutPlanId;
-                if (workoutPlanId == undefined) {
+                if (!workoutPlanId) {
                     throw new Error("A workout plan is required to start this workout");
                 }
 
-                const planExercises = await repositories.planExercises.listActiveByWorkoutPlanId(workoutPlanId);
+                if (input.plannedWorkoutId) {
+                    const plannedWorkout =
+                        await repositories.plannedWorkouts.findById(input.plannedWorkoutId);
 
-                for (const planExercise of planExercises) {
-
-                    const exercise = await repositories.exercises.findById(planExercise.exerciseId);
-
-                    if(!exercise) {
-                        throw new Error("Exercise not found");
+                    if (!plannedWorkout) {
+                        throw new Error("No planned workout found.");
                     }
-                    
-                    await repositories.sessionExercises.create({
-                        workoutSessionId: session.id,
-                        exerciseId: planExercise.exerciseId,
-                                exerciseNameSnapshot: exercise.name,
-                                targetSets: planExercise.targetSets,
-                                targetReps: planExercise.targetReps,
-                                targetWeight: planExercise.targetWeight,
-                                targetRestSeconds: planExercise.targetRestSeconds,
-                                orderIndex: planExercise.orderIndex,
-                                notes: planExercise.notes,
+
+                    if (plannedWorkout.status !== "planned") {
+                        throw new Error("Planned workout's status is not planned");
+                    }
+
+                    if (plannedWorkout.workoutPlanId !== workoutPlanId) {
+                        throw new Error("Workout plan id does not match.");
+                    }
+                }
+
+                const planExercises =
+                    await repositories.planExercises.listActiveByWorkoutPlanId(workoutPlanId);
+
+                // Exercises can't be added mid-session in the MVP, so an empty plan
+                // would start a session the user can do nothing with.
+                if (planExercises.length === 0) {
+                    throw new Error("This workout plan has no exercises");
+                }
+
+                const session = await repositories.workoutSessions.create(input);
+
+                if (session.plannedWorkoutId) {
+                    await repositories.plannedWorkouts.update({
+                        id: session.plannedWorkoutId,
+                        status: "in_progress",
                     });
                 }
 
-                return session;
-            })
+                // Copy plan exercises as snapshots so later plan edits don't change this session.
+                const exercises: SessionExercise[] = [];
+
+                for (const planExercise of planExercises) {
+                    const exercise = await repositories.exercises.findById(planExercise.exerciseId);
+
+                    if (!exercise) {
+                        throw new Error("Exercise not found");
+                    }
+
+                    const sessionExercise = await repositories.sessionExercises.create({
+                        workoutSessionId: session.id,
+                        exerciseId: planExercise.exerciseId,
+                        exerciseNameSnapshot: exercise.name,
+                        targetSets: planExercise.targetSets,
+                        targetReps: planExercise.targetReps,
+                        targetWeight: planExercise.targetWeight,
+                        targetRestSeconds: planExercise.targetRestSeconds,
+                        orderIndex: planExercise.orderIndex,
+                        notes: planExercise.notes,
+                    });
+
+                    exercises.push(sessionExercise);
+                }
+
+                return { kind: "started", workout: { session, exercises } };
+            });
         },
 
-        async resumeWorkout(id) {
-            throw new Error("Not implemented");
+        // Read-only, so no transaction. Returns the saved rows as-is, so the
+        // original start time and snapshots are preserved.
+        async resumeWorkout(userId) {
+            const session = await workoutSessionRepository.findInProgressByUserId(userId);
+
+            if (!session) {
+                return null;
+            }
+
+            const exercises = await sessionExerciseRepository.listByWorkoutSessionId(session.id);
+
+            return { session, exercises };
         },
 
-        async discardWorkout(id) {
-            throw new Error("Not Implemented");
-        }
+        async discardWorkout(sessionId) {
+            await transactionRunner.run(async (repositories) => {
+                const session = await repositories.workoutSessions.findById(sessionId);
+
+                if (!session) {
+                    throw new Error("No workout session found.");
+                }
+
+                // Throws if the session is no longer in progress.
+                await repositories.workoutSessions.discard(sessionId);
+
+                if (!session.plannedWorkoutId) {
+                    return;
+                }
+
+                const plannedWorkout =
+                    await repositories.plannedWorkouts.findById(session.plannedWorkoutId);
+
+                // Only undo the status this session set. Leave any other status alone.
+                if (plannedWorkout?.status === "in_progress") {
+                    await repositories.plannedWorkouts.update({
+                        id: plannedWorkout.id,
+                        status: "planned",
+                    });
+                }
+            });
+        },
     };
 }

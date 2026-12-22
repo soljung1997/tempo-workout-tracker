@@ -161,6 +161,7 @@ Represents a scheduled workout to be used for calendar planning
 - `planned_date` is stored as a device-local `YYYY-MM-DD` calendar date.
 - MVP planned workout statuses are `planned`, `in_progress`, `completed`, `missed`, and `cancelled`.
 - Starting a planned workout changes its status to `in_progress`.
+- Only a planned workout with status `planned` can be edited or cancelled. Any other status (`in_progress`, `completed`, `missed`, `cancelled`) is rejected with `PlannedWorkoutLockedError`.
 - A planned workout may be removed if it has no linked in-progress or completed session.
 - Removal preserves any linked discarded sessions.
 - Planned workouts linked to an in-progress or completed session cannot be removed.
@@ -194,15 +195,16 @@ Represents one actual workout performed by the user.
 - updated_at
 
 **Notes**
-- `workout_plan_id` is nullable so the user can do an unplanned/free workout.
+- A session can only be started from a workout plan. MVP has no free workouts, because exercises can't be added during a session. `workout_plan_id` stays nullable in the schema so history survives if the plan row is ever removed (`ON DELETE SET NULL`).
 - `session_name` can snapshot the plan name or store a custom name.
-- Each local user may have at most one `in_progress` session.
+- Each local user may have at most one `in_progress` session. Starting while one exists returns an `already_active` result carrying the existing session, so it is never replaced.
+- A plan with no active exercises can't be started.
 - `session_date` is the device-local date of the actual workout start.
 - Resuming a workout preserves the original start time and snapshots.
 - An in-progress planned workout cannot have its assigned plan or date changed and cannot be cancelled or removed until its session is discarded or completed.
 - `WorkoutSession` statuses are `in_progress`, `completed`, and `discarded`.
 - Discarding a session sets its status to `discarded`.
-- Its linked planned workout returns to `planned`.
+- Its linked planned workout returns to `planned`, but only if it is still `in_progress`. A planned workout in any other status is left unchanged.
 - Discard requires explicit user confirmation.
 - A session may start directly from a workout-plan template without a planned workout.
 - `planned_workout_id` is populated only when starting from a scheduled occurrence.
@@ -403,7 +405,7 @@ For tracking best lifts.
 - This preserves intended order and performed order separately if needed.
 
 ### Nullable Rule
-- `workout_plan_id` in `WorkoutSession` should be nullable for ad hoc workouts.
+- `workout_plan_id` in `WorkoutSession` is nullable in the schema (for `ON DELETE SET NULL`), but starting a session requires a plan in the MVP. Ad hoc workouts are deferred.
 - `exercise_id` in `SessionExercise` can remain non-null in v1, but making it nullable gives future flexibility if an exercise gets retired.
 
 ---
